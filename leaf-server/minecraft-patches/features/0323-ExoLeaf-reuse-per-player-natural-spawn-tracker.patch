@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 1VicTim1 <184650295+1VicTim1@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 16:30:20 +0000
+Subject: [PATCH] ExoLeaf: reuse per-player natural spawn tracker
+
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 8dab493f2d7fa1e5d02024f3c02d69f09a57072f..6a84eb551a5a734a1a84e31e25933e6d505e66c6 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -138,6 +138,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     private final ChunkStatusUpdateListener chunkStatusListener;
+     private final ChunkMap.DistanceManager distanceManager;
+     private final PlayerMap playerMap = new PlayerMap();
++    private final Consumer<Entity> naturalSpawnMobTracker = this::updatePlayerMobTypeMap; // ExoLeaf - reuse the per-player mob cap callback
+     public final Int2ObjectMap<ChunkMap.TrackedEntity> entityMap = new it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap<>(); // Gale - VMP - use linked map for entity trackers - provides faster iteration
+     private final Long2ByteMap chunkTypeCache = new Long2ByteOpenHashMap();
+     // Paper - rewrite chunk system
+@@ -237,6 +238,12 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         // Paper - rewrite chunk system
+     }
+ 
++    // ExoLeaf start - reuse the per-player mob cap callback
++    public final Consumer<Entity> getNaturalSpawnMobTracker() {
++        return this.naturalSpawnMobTracker;
++    }
++    // ExoLeaf end - reuse the per-player mob cap callback
++
+     // Paper start - Optional per player mob spawns
+     public void updatePlayerMobTypeMap(final Entity entity) {
+         if (!this.level.paperConfig().entities.spawning.perPlayerMobSpawns) {
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 362b013cceca8bdd585586c877566611da5f8f55..8fa783c45d8e3c37d9d301cc1d89c0d15090c853 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -268,7 +268,7 @@ public final class NaturalSpawner {
+             if (canSpawn) {
+                 // Paper PR start - throttle failed spawn attempts
+                 int spawnCount = spawnCategoryForChunk(mobCategory, level, chunk, state.spawnPredicate, state.afterSpawnCallback, // ExoLeaf - reuse spawn state callbacks
+-                    maxSpawns, level.paperConfig().entities.spawning.perPlayerMobSpawns ? level.getChunkSource().chunkMap::updatePlayerMobTypeMap : null, generator); // Leaf - optimize mob spawning
++                    maxSpawns, level.paperConfig().entities.spawning.perPlayerMobSpawns ? level.getChunkSource().chunkMap.getNaturalSpawnMobTracker() : null, generator); // Leaf - optimize mob spawning // ExoLeaf - reuse the per-player mob cap callback
+                 if (spawnCount == 0) {
+                     chunk.failedSpawnAttempts[mobCategory.ordinal()]++;
+                 } else {
