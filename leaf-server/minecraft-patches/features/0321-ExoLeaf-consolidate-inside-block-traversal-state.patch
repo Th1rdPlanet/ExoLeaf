@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ffhsdjh <122aaa121@gmail.com>
+Date: Tue, 1 Dec 2026 15:49:01 +0000
+Subject: [PATCH] ExoLeaf: consolidate inside-block traversal state
+
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index baa66320f2b8f773add39133f835b476e9ccb8f8..a3709a2d7e6ec78ed032166b06c266091de8390e 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -25,7 +25,6 @@ import java.util.Objects;
+ import java.util.Optional;
+ import java.util.Set;
+ import java.util.UUID;
+-import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.function.BiConsumer;
+ import java.util.function.Predicate;
+ import java.util.stream.Stream;
+@@ -120,6 +119,7 @@ import net.minecraft.world.level.block.Rotation;
+ import net.minecraft.world.level.block.SoundType;
+ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.border.WorldBorder;
++import net.minecraft.world.level.chunk.ChunkAccess;
+ import net.minecraft.world.level.entity.EntityAccess;
+ import net.minecraft.world.level.entity.EntityInLevelCallback;
+ import net.minecraft.world.level.gameevent.DynamicGameEventListener;
+@@ -2027,18 +2027,19 @@ public abstract class Entity
+         // Leaf start - optimize checkInsideBlocks calls
+         final ServerLevel level = (ServerLevel) this.level();
+         AABB deflatedBoundingBoxAtTarget = this.getBoundingBox().move(to.subtract(this.position())).deflate(1.0E-5F);
+-        final net.minecraft.world.level.chunk.ChunkAccess[] cachedChunk = {null};
+-        final long[] cachedChunkPos = { Long.MIN_VALUE };
+         boolean movedFar = from.distanceToSqr(to) > Mth.square(0.9999900000002526);
+         boolean debugEntityBlockIntersections = this.level instanceof ServerLevel serverLevel
+             && serverLevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS);
+-        AtomicInteger iterations = new AtomicInteger();
+-        BlockGetter.forEachBlockIntersectedBetween(
+-            from,
+-            to,
+-            deflatedBoundingBoxAtTarget,
+-            (blockIntersection, iteration) -> {
+-                if (!this.isAlive()) {
++
++        // ExoLeaf - keep the state of this synchronous traversal on the visitor.
++        final class InsideBlockVisitor implements BlockGetter.BlockStepVisitor {
++            private @Nullable ChunkAccess cachedChunk;
++            private long cachedChunkPos = Long.MIN_VALUE;
++            private int iterations;
++
++            @Override
++            public boolean visit(final BlockPos blockIntersection, final int iteration) {
++                if (!Entity.this.isAlive()) {
+                     return false;
+                 }
+ 
+@@ -2046,19 +2047,19 @@ public abstract class Entity
+                     return false;
+                 }
+ 
+-                iterations.set(iteration);
++                this.iterations = iteration;
+                 final int chunkX = blockIntersection.getX() >> 4;
+                 final int chunkZ = blockIntersection.getZ() >> 4;
+                 final long currentChunkPos = ChunkPos.pack(chunkX, chunkZ);
+                 BlockState state;
+ 
+-                if (cachedChunkPos[0] != currentChunkPos) {
+-                    cachedChunk[0] = level.getChunkIfLoaded(chunkX, chunkZ);
+-                    cachedChunkPos[0] = currentChunkPos;
++                if (this.cachedChunkPos != currentChunkPos) {
++                    this.cachedChunk = level.getChunkIfLoaded(chunkX, chunkZ);
++                    this.cachedChunkPos = currentChunkPos;
+                 }
+ 
+-                if (cachedChunk[0] != null) {
+-                    state = cachedChunk[0].getBlockState(blockIntersection);
++                if (this.cachedChunk != null) {
++                    state = this.cachedChunk.getBlockState(blockIntersection);
+                 } else {
+                     state = level.getBlockStateIfLoaded(blockIntersection);
+                     if (state == null) {
+@@ -2067,40 +2068,40 @@ public abstract class Entity
+                 }
+                 if (state.isAir()) {
+                     if (debugEntityBlockIntersections) {
+-                        this.debugBlockIntersection(level, blockIntersection.immutable(), false, false);
++                        Entity.this.debugBlockIntersection(level, blockIntersection.immutable(), false, false);
+                     }
+ 
+                     return true;
+                 } else {
+-                    VoxelShape intersectShape = state.getEntityInsideCollisionShape(level, blockIntersection, this);
++                    VoxelShape intersectShape = state.getEntityInsideCollisionShape(level, blockIntersection, Entity.this);
+                     boolean insideBlock = intersectShape == Shapes.block()
+-                        || this.collidedWithShapeMovingFrom(from, to, intersectShape.move(new Vec3(blockIntersection))); // Leaf - optimize collidedAlongVector
++                        || Entity.this.collidedWithShapeMovingFrom(from, to, intersectShape.move(new Vec3(blockIntersection))); // Leaf - optimize collidedAlongVector
+                     final FluidState fluidState = state.getFluidState();
+-                    boolean insideFluid = !fluidState.isEmpty() && this.collidedWithFluid(fluidState, blockIntersection, from, to);
++                    boolean insideFluid = !fluidState.isEmpty() && Entity.this.collidedWithFluid(fluidState, blockIntersection, from, to);
+                     if ((insideBlock || insideFluid) && visitedBlocks.add(blockIntersection.asLong())) {
+                         if (insideBlock) {
+                             try {
+                                 boolean isPrecise = movedFar || deflatedBoundingBoxAtTarget.intersects(blockIntersection);
+                                 effectCollector.advanceStep(iteration, blockIntersection); // Paper - track position inside effect was triggered on
+-                                state.entityInside(level, blockIntersection, this, effectCollector, isPrecise);
+-                                this.onInsideBlock(state);
++                                state.entityInside(level, blockIntersection, Entity.this, effectCollector, isPrecise);
++                                Entity.this.onInsideBlock(state);
+                             } catch (Throwable t) {
+                                 CrashReport report = CrashReport.forThrowable(t, "Colliding entity with block");
+                                 CrashReportCategory category = report.addCategory("Block being collided with");
+-                                CrashReportCategory.populateBlockDetails(category, this.level(), blockIntersection, state);
++                                CrashReportCategory.populateBlockDetails(category, Entity.this.level(), blockIntersection, state);
+                                 CrashReportCategory entityCategory = report.addCategory("Entity being checked for collision");
+-                                this.fillCrashReportCategory(entityCategory);
++                                Entity.this.fillCrashReportCategory(entityCategory);
+                                 throw new ReportedException(report);
+                             }
+                         }
+ 
+                         if (insideFluid) {
+                             effectCollector.advanceStep(iteration, blockIntersection); // Paper - track position inside effect was triggered on
+-                            state.getFluidState().entityInside(level, blockIntersection, this, effectCollector);
++                            state.getFluidState().entityInside(level, blockIntersection, Entity.this, effectCollector);
+                         }
+ 
+                         if (debugEntityBlockIntersections) {
+-                            this.debugBlockIntersection(level, blockIntersection.immutable(), insideBlock, insideFluid);
++                            Entity.this.debugBlockIntersection(level, blockIntersection.immutable(), insideBlock, insideFluid);
+                         }
+ 
+                         return true;
+@@ -2109,8 +2110,11 @@ public abstract class Entity
+                     }
+                 }
+             }
+-        );
+-        return iterations.get() + 1;
++        }
++
++        final InsideBlockVisitor visitor = new InsideBlockVisitor();
++        BlockGetter.forEachBlockIntersectedBetween(from, to, deflatedBoundingBoxAtTarget, visitor);
++        return visitor.iterations + 1;
+     }
+     // Leaf end - optimize checkInsideBlocks calls
+ 
