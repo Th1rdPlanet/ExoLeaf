@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 1VicTim1 <184650295+1VicTim1@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 16:10:30 +0000
+Subject: [PATCH] ExoLeaf: reuse natural spawn callbacks across chunks
+
+
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index f9c12fbb316a190880f5ed4b5531243b0e956368..362b013cceca8bdd585586c877566611da5f8f55 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -267,7 +267,7 @@ public final class NaturalSpawner {
+             }
+             if (canSpawn) {
+                 // Paper PR start - throttle failed spawn attempts
+-                int spawnCount = spawnCategoryForChunk(mobCategory, level, chunk, state::canSpawn, state::afterSpawn,
++                int spawnCount = spawnCategoryForChunk(mobCategory, level, chunk, state.spawnPredicate, state.afterSpawnCallback, // ExoLeaf - reuse spawn state callbacks
+                     maxSpawns, level.paperConfig().entities.spawning.perPlayerMobSpawns ? level.getChunkSource().chunkMap::updatePlayerMobTypeMap : null, generator); // Leaf - optimize mob spawning
+                 if (spawnCount == 0) {
+                     chunk.failedSpawnAttempts[mobCategory.ordinal()]++;
+@@ -872,6 +872,10 @@ public final class NaturalSpawner {
+         private final PotentialCalculator spawnPotential;
+         private final Object2IntMap<MobCategory> unmodifiableMobCategoryCounts;
+         private final LocalMobCapCalculator localMobCapCalculator;
++        // ExoLeaf start - reuse spawn state callbacks
++        private final SpawnPredicate spawnPredicate = this::canSpawn;
++        private final AfterSpawnCallback afterSpawnCallback = this::afterSpawn;
++        // ExoLeaf end - reuse spawn state callbacks
+         private @Nullable BlockPos lastCheckedPos;
+         private @Nullable EntityType<?> lastCheckedType;
+         private double lastCharge;
