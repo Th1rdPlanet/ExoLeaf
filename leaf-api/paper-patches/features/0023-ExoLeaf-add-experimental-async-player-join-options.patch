@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 1VicTim1 <184650295+1VicTim1@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:49:15 +0000
+Subject: [PATCH] ExoLeaf: add experimental async player join options
+
+
+diff --git a/src/main/java/org/bukkit/event/player/PlayerJoinEvent.java b/src/main/java/org/bukkit/event/player/PlayerJoinEvent.java
+index c3f4300f74f3faca8db6d30905869a1120281361..29fc8fbfd79c0b62ced2c5271e104b3f770f1a21 100644
+--- a/src/main/java/org/bukkit/event/player/PlayerJoinEvent.java
++++ b/src/main/java/org/bukkit/event/player/PlayerJoinEvent.java
+@@ -22,7 +22,12 @@ public class PlayerJoinEvent extends PlayerEvent {
+ 
+     @ApiStatus.Internal
+     public PlayerJoinEvent(@NotNull final Player playerJoined, @Nullable final Component joinMessage) {
+-        super(playerJoined);
++        this(playerJoined, joinMessage, false);
++    }
++
++    @ApiStatus.Internal
++    public PlayerJoinEvent(@NotNull final Player playerJoined, @Nullable final Component joinMessage, final boolean asynchronous) {
++        super(playerJoined, asynchronous);
+         this.joinMessage = joinMessage;
+     }
+ 

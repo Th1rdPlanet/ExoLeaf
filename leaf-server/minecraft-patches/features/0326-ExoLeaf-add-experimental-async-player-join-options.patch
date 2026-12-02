@@ -1,0 +1,565 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 1VicTim1 <184650295+1VicTim1@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:49:15 +0000
+Subject: [PATCH] ExoLeaf: add experimental async player join options
+
+
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index 1a7e552727cf3e3adf6cd614167c92b90373e235..323784a579a30e737e8d2b9a34d99221592729c1 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -121,6 +121,7 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     public java.util.@Nullable Optional<net.minecraft.network.chat.Component> legacySavedLoginEventResultOverride; // Paper - playerloginevent
+     public boolean handledLegacyLoginEvent; // Paper - playerloginevent
+     public net.minecraft.server.level.@Nullable ServerPlayer savedPlayerForLegacyEvents; // Paper - playerloginevent & PlayerSpawnLocationEvent
++    public net.minecraft.server.players.PlayerList.@Nullable PreparedJoinFiles preparedLegacyJoinFiles;
+     public org.bukkit.event.player.PlayerResourcePackStatusEvent.@Nullable Status resourcePackStatus; // Paper
+     // Paper start - Optimize network
+     public boolean isPending = true;
+diff --git a/net/minecraft/server/PlayerAdvancements.java b/net/minecraft/server/PlayerAdvancements.java
+index 66955784b1b18756b94cae48629975a586899602..5bc44e5b9945b3085f6edd21d8edc715adc548ec 100644
+--- a/net/minecraft/server/PlayerAdvancements.java
++++ b/net/minecraft/server/PlayerAdvancements.java
+@@ -66,6 +66,13 @@ public class PlayerAdvancements {
+ 
+     public PlayerAdvancements(
+         final DataFixer dataFixer, final PlayerList playerList, final ServerAdvancementManager manager, final Path playerSavePath, final ServerPlayer player
++    ) {
++        this(dataFixer, playerList, manager, playerSavePath, player, readJoinFile(playerSavePath));
++    }
++
++    public PlayerAdvancements(
++        final DataFixer dataFixer, final PlayerList playerList, final ServerAdvancementManager manager, final Path playerSavePath,
++        final ServerPlayer player, final @Nullable JsonElement prepared
+     ) {
+         this.playerList = playerList;
+         this.playerSavePath = playerSavePath;
+@@ -73,7 +80,7 @@ public class PlayerAdvancements {
+         this.tree = manager.tree();
+         int defaultVersion = 1343;
+         this.codec = DataFixTypes.ADVANCEMENTS.wrapCodec(PlayerAdvancements.Data.CODEC, dataFixer, 1343);
+-        this.load(manager);
++        this.load(manager, prepared);
+     }
+ 
+     public void setPlayer(final ServerPlayer player) {
+@@ -93,7 +100,7 @@ public class PlayerAdvancements {
+         this.isFirstPacket = true;
+         this.lastSelectedTab = null;
+         this.tree = manager.tree();
+-        this.load(manager);
++        this.load(manager, readJoinFile(this.playerSavePath));
+     }
+ 
+     private void registerListeners(final ServerAdvancementManager manager) {
+@@ -112,14 +119,23 @@ public class PlayerAdvancements {
+         }
+     }
+ 
+-    private void load(final ServerAdvancementManager manager) {
+-        if (Files.isRegularFile(this.playerSavePath)) {
+-            try (Reader reader = Files.newBufferedReader(this.playerSavePath, StandardCharsets.UTF_8)) {
+-                JsonElement json = StrictJsonParser.parse(reader);
+-                PlayerAdvancements.Data data = this.codec.parse(JsonOps.INSTANCE, json).getOrThrow(JsonParseException::new);
+-                this.applyFrom(manager, data);
++    public static @Nullable JsonElement readJoinFile(final Path file) {
++        if (Files.isRegularFile(file)) {
++            try (Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
++                return StrictJsonParser.parse(reader);
+             } catch (IOException | JsonIOException e) {
+-                LOGGER.error("Couldn't access player advancements in {}", this.playerSavePath, e);
++                LOGGER.error("Couldn't access player advancements in {}", file, e);
++            } catch (JsonParseException e) {
++                LOGGER.error("Couldn't parse player advancements in {}", file, e);
++            }
++        }
++        return null;
++    }
++
++    private void load(final ServerAdvancementManager manager, final @Nullable JsonElement prepared) {
++        if (prepared != null) {
++            try {
++                this.applyFrom(manager, this.codec.parse(JsonOps.INSTANCE, prepared).getOrThrow(JsonParseException::new));
+             } catch (JsonParseException e) {
+                 LOGGER.error("Couldn't parse player advancements in {}", this.playerSavePath, e);
+             }
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 26cf073ca47567720c4f818ddce4d275da545061..69c4bbaaa1e2e90a2f2767c4224dca68d4756cc7 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -494,14 +494,21 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     public boolean hasTickedAtLeastOnceInNewWorld = false; // Leaf - SparklyPaper - parallel world ticking (fixes bug in DreamResourceReset where the inventory is opened AFTER the player has changed worlds, if you click with the quick tp torch in a chest, because the inventory is opened AFTER the player has teleported)
+ 
+     public ServerPlayer(final MinecraftServer server, final ServerLevel level, final GameProfile gameProfile, final ClientInformation clientInformation) {
++        this(server, level, gameProfile, clientInformation, null);
++    }
++
++    public ServerPlayer(final MinecraftServer server, final ServerLevel level, final GameProfile gameProfile,
++                        final ClientInformation clientInformation, final net.minecraft.server.players.PlayerList.@Nullable PreparedJoinFiles prepared) {
+         super(level, gameProfile);
+         this.server = server;
+         this.textFilter = server.createTextFilterForPlayer(this);
+         this.gameMode = server.createGameModeForPlayer(this);
+         this.gameMode.setGameModeForPlayer(this.calculateGameModeForNewPlayer(null), null);
+         this.recipeBook = new ServerRecipeBook((id, output) -> server.getRecipeManager().listDisplaysForRecipe(id, output));
+-        this.stats = server.getPlayerList().getPlayerStats(this);
+-        this.advancements = server.getPlayerList().getPlayerAdvancements(this);
++        this.stats = prepared == null ? server.getPlayerList().getPlayerStats(this)
++            : new ServerStatsCounter(server, prepared.statsPath(), prepared.stats());
++        this.advancements = prepared == null ? server.getPlayerList().getPlayerAdvancements(this)
++            : server.getPlayerList().createPreparedAdvancements(this, prepared);
+         this.updateOptionsNoEvents(clientInformation); // Paper - don't call options events on login
+         this.object = null;
+         // CraftBukkit start
+diff --git a/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java b/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
+index b6fbcd4329d94af940b1aff50d9b1ae7e491ca1b..6f4c07a24c7bcd439a6fceb27976affce22378e4 100644
+--- a/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
+@@ -193,6 +193,7 @@ public class ServerConfigurationPacketListenerImpl extends ServerCommonPacketLis
+     }
+ 
+     private volatile boolean changingState = false; // Leaf - Async switch connection state
++    private boolean finishingJoin;
+     @Override
+     public void handleConfigurationFinished(final ServerboundFinishConfigurationPacket packet) {
+         // Leaf start - Async switch connection state
+@@ -215,11 +216,26 @@ public class ServerConfigurationPacketListenerImpl extends ServerCommonPacketLis
+         }
+         // Leaf end - Async switch connection state
+         PacketUtils.ensureRunningOnSameThread(packet, this, this.server.packetProcessor());
++        if (this.finishingJoin) {
++            return;
++        }
++        this.finishingJoin = true;
+         if (!org.dreeam.leaf.config.modules.network.AlternativeJoin.enabled) { // Leaf - Async switch connection state
+         this.finishCurrentTask(JoinWorldTask.TYPE);
+         this.connection.setupOutboundProtocol(GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(this.server.registryAccess())));
+         } // Leaf - Async switch connection state
+ 
++        if (org.dreeam.leaf.config.modules.async.AsyncPlayerDataSave.finalJoinsPerTick > 0) {
++            this.server.getPlayerList().queueFinalJoin(this);
++        } else {
++            this.finishJoin();
++        }
++    }
++
++    public void finishJoin() {
++        if (!this.isAcceptingMessages()) {
++            return;
++        }
+         try {
+             PlayerList playerList = this.server.getPlayerList();
+             if (playerList.getPlayer(this.gameProfile.id()) != null) {
+diff --git a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
+index e95ecccc4fa02fb7b7effcc0866f76b6c89efc34..735e49e84d8c2d4dbd782b63f1ff9cd1d068dee0 100644
+--- a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
+@@ -159,6 +159,10 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+ 
+     @Override
+     public void onDisconnect(final DisconnectionDetails details) {
++        if (this.legacyJoinFiles != null) {
++            this.legacyJoinFiles.cancel(false);
++            this.legacyJoinFiles = null;
++        }
+         // ExoLeaf start - async player data prefetch: nothing will consume it now
+         if (this.authenticatedProfile != null) {
+             this.server.getPlayerList().playerIo.cancelPrefetch(new NameAndId(this.authenticatedProfile));
+@@ -248,13 +252,34 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+ 
+     private void verifyLoginAndFinishConnectionSetup(final GameProfile profile) {
+         PlayerList playerList = this.server.getPlayerList();
+-        Component error = org.bukkit.craftbukkit.event.CraftEventFactory.handleLoginResult(playerList.canPlayerLogin(this.connection.getRemoteAddress(), new NameAndId(profile)), this.paperLoginConnection, this.connection, profile, this.server, true); // Paper
++        if (org.dreeam.leaf.config.modules.async.AsyncPlayerDataSave.prepareJoinData
++            && !this.isPlayerAlreadyInWorld(profile)
++            && org.bukkit.event.player.PlayerLoginEvent.getHandlerList().getRegisteredListeners().length != 0) {
++            if (this.legacyJoinFiles == null) {
++                this.legacyJoinFiles = playerList.prepareJoinFiles(profile.id());
++            }
++            if (!this.legacyJoinFiles.isDone()) {
++                return;
++            }
++            try {
++                this.connection.preparedLegacyJoinFiles = this.legacyJoinFiles.join();
++            } catch (java.util.concurrent.CompletionException failure) {
++                LOGGER.warn("Could not prepare legacy login files for {}", profile.name(), failure);
++            }
++        }
++        final Component error;
++        try {
++            error = org.bukkit.craftbukkit.event.CraftEventFactory.handleLoginResult(playerList.canPlayerLogin(this.connection.getRemoteAddress(), new NameAndId(profile)), this.paperLoginConnection, this.connection, profile, this.server, true); // Paper
++        } finally {
++            this.connection.preparedLegacyJoinFiles = null;
++            this.legacyJoinFiles = null;
++        }
+         if (error != null) {
+             this.disconnectAsync(error); // Paper
+         } else {
+             // ExoLeaf start - async player data prefetch: the file read is usually done
+             // by the time the configuration phase asks for it
+-            if (org.dreeam.leaf.config.modules.lobby.LobbyMode.asyncDataLoad) {
++            if (org.dreeam.leaf.config.modules.lobby.LobbyMode.asyncDataLoad && !org.dreeam.leaf.config.modules.async.AsyncPlayerDataSave.prepareJoinData) {
+                 playerList.playerIo.prefetch(new NameAndId(profile));
+             }
+             // ExoLeaf end
+@@ -279,6 +304,8 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+         }
+     }
+ 
++    private @Nullable java.util.concurrent.CompletableFuture<PlayerList.PreparedJoinFiles> legacyJoinFiles;
++
+     private void finishLoginAndWaitForClient(final GameProfile gameProfile) {
+         this.state = ServerLoginPacketListenerImpl.State.PROTOCOL_SWITCHING;
+         this.connection.send(new ClientboundLoginFinishedPacket(gameProfile, this.server.getConnection().getSessionId()));
+diff --git a/net/minecraft/server/network/config/PrepareSpawnTask.java b/net/minecraft/server/network/config/PrepareSpawnTask.java
+index f6601bc30fa37a309923ea9883b04233f83b2c0b..1a4ffc0661229c428cfea9b645649d5fcd9e5224 100644
+--- a/net/minecraft/server/network/config/PrepareSpawnTask.java
++++ b/net/minecraft/server/network/config/PrepareSpawnTask.java
+@@ -5,6 +5,7 @@ import java.util.Optional;
+ import java.util.concurrent.CompletableFuture;
+ import java.util.function.Consumer;
+ import net.minecraft.core.BlockPos;
++import net.minecraft.nbt.CompoundTag;
+ import net.minecraft.network.Connection;
+ import net.minecraft.network.protocol.Packet;
+ import net.minecraft.server.MinecraftServer;
+@@ -17,6 +18,7 @@ import net.minecraft.server.level.progress.LevelLoadListener;
+ import net.minecraft.server.network.CommonListenerCookie;
+ import net.minecraft.server.network.ConfigurationTask;
+ import net.minecraft.server.players.NameAndId;
++import net.minecraft.server.players.PlayerList;
+ import net.minecraft.util.ProblemReporter;
+ import net.minecraft.world.level.ChunkPos;
+ import net.minecraft.world.level.storage.LevelData;
+@@ -52,11 +54,23 @@ public class PrepareSpawnTask implements ConfigurationTask {
+ 
+     @Override
+     public void start(final Consumer<Packet<?>> connection) {
++        final PlayerList playerList = this.server.getPlayerList();
++        if (org.dreeam.leaf.config.modules.async.AsyncPlayerDataSave.prepareJoinData) {
++            final var data = playerList.loadPlayerDataAsync(this.nameAndId);
++            final CompletableFuture<PlayerList.PreparedJoinFiles> files = this.listener.connection.savedPlayerForLegacyEvents == null
++                ? playerList.prepareJoinFiles(this.nameAndId.id()) : CompletableFuture.completedFuture(null);
++            this.state = new Loading(data, files);
++        } else {
++            this.prepareSpawn(playerList.loadPlayerData(this.nameAndId));
++        }
++    }
++
++    private @Nullable Optional<CompoundTag> preparedData;
++    private PlayerList.@Nullable PreparedJoinFiles preparedFiles;
++
++    private void prepareSpawn(final Optional<CompoundTag> data) {
+         try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(LOGGER)) {
+-            Optional<ValueInput> loadedData = this.server
+-                .getPlayerList()
+-                .loadPlayerData(this.nameAndId)
+-                .map(tag -> TagValueInput.create(reporter, this.server.registryAccess(), tag));
++            Optional<ValueInput> loadedData = data.map(tag -> TagValueInput.create(reporter, this.server.registryAccess(), tag));
+             // Paper start - move logic in Entity to here, to use bukkit supplied world UUID & reset to main world spawn if no valid world is found
+             this.newPlayer = loadedData.isEmpty(); // New players don't have saved data!
+             net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> resourceKey = null; // Paper
+@@ -118,6 +132,14 @@ public class PrepareSpawnTask implements ConfigurationTask {
+     public boolean tick() {
+         return switch (this.state) {
+             case null -> false;
++            case Loading loading -> {
++                if (loading.data().isDone() && loading.files().isDone()) {
++                    this.preparedData = loading.data().join();
++                    this.preparedFiles = loading.files().join();
++                    this.prepareSpawn(this.preparedData);
++                }
++                yield false;
++            }
+             case PrepareSpawnTask.Preparing preparing -> {
+                 PrepareSpawnTask.Ready ready = preparing.tick();
+                 if (ready != null) {
+@@ -149,9 +171,14 @@ public class PrepareSpawnTask implements ConfigurationTask {
+     public void close() {
+         if (this.state instanceof PrepareSpawnTask.Preparing preparing) {
+             preparing.cancel();
++        } else if (this.state instanceof Loading loading) {
++            loading.data().cancel(false);
++            loading.files().cancel(false);
+         }
+ 
+         this.state = null;
++        this.preparedData = null;
++        this.preparedFiles = null;
+     }
+ 
+     @Override
+@@ -194,7 +221,8 @@ public class PrepareSpawnTask implements ConfigurationTask {
+                             PrepareSpawnTask.this.server,
+                             PrepareSpawnTask.this.server.overworld(),
+                             PrepareSpawnTask.this.profile,
+-                            net.minecraft.server.level.ClientInformation.createDefault()
++                            net.minecraft.server.level.ClientInformation.createDefault(),
++                            PrepareSpawnTask.this.preparedFiles
+                         );
+                         PrepareSpawnTask.this.listener.connection.savedPlayerForLegacyEvents = player;
+                     }
+@@ -277,15 +305,17 @@ public class PrepareSpawnTask implements ConfigurationTask {
+                 player.updateOptionsNoEvents(cookie.clientInformation());
+                 player.setServerLevel(this.spawnLevel);
+             } else {
+-                player = new ServerPlayer(PrepareSpawnTask.this.server, this.spawnLevel, cookie.gameProfile(), cookie.clientInformation());
++                player = new ServerPlayer(PrepareSpawnTask.this.server, this.spawnLevel, cookie.gameProfile(), cookie.clientInformation(), PrepareSpawnTask.this.preparedFiles);
+             }
+             // Paper end - configuration api - possibly use legacy saved server player instance
+             PrepareSpawnTask.this.listener.paperConnection.applyPendingEntityId(player); // Paper - internal entity id api - possibly override player network id if plugins used internal API to configure it.
+ 
+             try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(player.problemPath(), PrepareSpawnTask.LOGGER)) {
+-                Optional<ValueInput> input = PrepareSpawnTask.this.server
+-                    .getPlayerList()
+-                    .loadPlayerData(PrepareSpawnTask.this.nameAndId)
++                final Optional<CompoundTag> data = PrepareSpawnTask.this.preparedData != null
++                    ? PrepareSpawnTask.this.preparedData : PrepareSpawnTask.this.server.getPlayerList().loadPlayerData(PrepareSpawnTask.this.nameAndId);
++                PrepareSpawnTask.this.preparedData = null;
++                PrepareSpawnTask.this.preparedFiles = null;
++                Optional<ValueInput> input = data
+                     // CraftBukkit start
+                     .map(tag -> {
+                         org.bukkit.craftbukkit.entity.CraftPlayer craftPlayer = player.getBukkitEntity();
+@@ -310,16 +340,21 @@ public class PrepareSpawnTask implements ConfigurationTask {
+                 }
+                 // Paper end - Entity#getEntitySpawnReason
+                 player.snapTo(this.spawnPosition, this.spawnAngle.x, this.spawnAngle.y);
+-                PrepareSpawnTask.this.server.getPlayerList().placeNewPlayer(connection, player, cookie);
+-                input.ifPresent(tag -> {
+-                    player.loadAndSpawnEnderPearls(tag);
+-                    player.loadAndSpawnParentVehicle(tag);
+-                });
++                final var registryAccess = PrepareSpawnTask.this.server.registryAccess();
++                PrepareSpawnTask.this.server.getPlayerList().placeNewPlayer(connection, player, cookie, () -> data.ifPresent(tag -> {
++                    try (ProblemReporter.ScopedCollector spawnReporter = new ProblemReporter.ScopedCollector(player.problemPath(), PrepareSpawnTask.LOGGER)) {
++                        final ValueInput spawnData = TagValueInput.create(spawnReporter, registryAccess, tag);
++                        player.loadAndSpawnEnderPearls(spawnData);
++                        player.loadAndSpawnParentVehicle(spawnData);
++                    }
++                }));
+                 return player;
+             }
+         }
+     }
+ 
+-    private sealed interface State permits PrepareSpawnTask.Preparing, PrepareSpawnTask.Ready {
++    private record Loading(CompletableFuture<Optional<CompoundTag>> data, CompletableFuture<PlayerList.PreparedJoinFiles> files) implements State {}
++
++    private sealed interface State permits PrepareSpawnTask.Loading, PrepareSpawnTask.Preparing, PrepareSpawnTask.Ready {
+     }
+ }
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index 55a8c183c34b1b64349a742de877938a2bc8e30b..f363e81787de0479a95a38167f1181fc2272e084 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -160,6 +160,10 @@ public abstract class PlayerList {
+     abstract public void loadAndSaveFiles(); // Paper - fix converting txt to json file; moved from DedicatedPlayerList constructor
+ 
+     public void placeNewPlayer(final Connection connection, final ServerPlayer player, final CommonListenerCookie cookie) {
++        this.placeNewPlayer(connection, player, cookie, () -> {});
++    }
++
++    public void placeNewPlayer(final Connection connection, final ServerPlayer player, final CommonListenerCookie cookie, final Runnable afterPlacement) {
+         if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureOnlyTickThread("Cannot place new player off-main"); // Leaf - SparklyPaper - parallel world ticking (additional concurrency issues logs)
+         player.isRealPlayer = true; // Paper
+         player.loginTime = System.currentTimeMillis(); // Paper - Replace OfflinePlayer#getLastPlayed
+@@ -227,7 +231,6 @@ public abstract class PlayerList {
+ 
+         // CraftBukkit start
+         component.withStyle(ChatFormatting.YELLOW);
+-        Component joinMessage = component; // Paper - Adventure
+         playerConnection.teleport(player.getX(), player.getY(), player.getZ(), player.getYRot(), player.getXRot());
+         ServerStatus status = this.server.getStatus();
+         if (status != null && !cookie.transferred()) {
+@@ -260,19 +263,52 @@ public abstract class PlayerList {
+         // Ensure that player inventory is populated with its viewer
+         player.containerMenu.transferTo(player.containerMenu, bukkitPlayer);
+ 
+-        org.bukkit.event.player.PlayerJoinEvent playerJoinEvent = new org.bukkit.event.player.PlayerJoinEvent(bukkitPlayer, getJoinMsg(component, bukkitPlayer)); // Paper - Adventure // Leaf - Configurable connection message - join message
++        final boolean asyncJoinEvent = org.dreeam.leaf.config.modules.async.AsyncPlayerDataSave.dispatchJoinEvent
++            && !connection.isMemoryConnection()
++            && org.bukkit.event.player.PlayerJoinEvent.getHandlerList().getRegisteredListeners().length != 0;
++        org.bukkit.event.player.PlayerJoinEvent playerJoinEvent = new org.bukkit.event.player.PlayerJoinEvent(bukkitPlayer, getJoinMsg(component, bukkitPlayer), asyncJoinEvent);
++        if (asyncJoinEvent) {
++            java.util.concurrent.CompletableFuture.runAsync(() -> {
++                if (connection.isConnected()) {
++                    this.cserver.getPluginManager().callEvent(playerJoinEvent);
++                }
++            }, net.minecraft.util.Util.backgroundExecutor()).whenComplete((unused, failure) -> this.server.scheduleOnMain(() -> {
++                if (!connection.isConnected() || this.getPlayer(player.getUUID()) != player) {
++                    return;
++                }
++                if (failure != null) {
++                    LOGGER.error("Experimental PlayerJoinEvent failed for {}", player.getPlainTextName(), failure);
++                    playerConnection.disconnect(Component.translatable("multiplayer.disconnect.invalid_player_data"));
++                    return;
++                }
++                try {
++                    this.finishPlayerPlacement(player, playerConnection, level, playerJoinEvent, exoLobbyJoin, address);
++                    afterPlacement.run();
++                } catch (Exception exception) {
++                    LOGGER.error("Couldn't finish experimental player join for {}", player.getPlainTextName(), exception);
++                    playerConnection.disconnect(Component.translatable("multiplayer.disconnect.invalid_player_data"));
++                }
++            }));
++            return;
++        }
+         this.cserver.getPluginManager().callEvent(playerJoinEvent);
++        this.finishPlayerPlacement(player, playerConnection, level, playerJoinEvent, exoLobbyJoin, address);
++        afterPlacement.run();
++    }
+ 
++    private void finishPlayerPlacement(final ServerPlayer player, final ServerGamePacketListenerImpl playerConnection, ServerLevel level,
++                                       final org.bukkit.event.player.PlayerJoinEvent playerJoinEvent, final boolean exoLobbyJoin, final String address) {
+         if (!player.connection.isAcceptingMessages()) {
+             return;
+         }
+ 
++        final org.bukkit.craftbukkit.entity.CraftPlayer bukkitPlayer = player.getBukkitEntity();
+         player.didPlayerJoinEvent = true; // Gale - EMC - do not process chat/commands before player has joined
+ 
+         final net.kyori.adventure.text.Component jm = playerJoinEvent.joinMessage();
+ 
+         if (org.dreeam.leaf.config.modules.misc.ConnectionMessage.joinEnabled && jm != null && !jm.equals(net.kyori.adventure.text.Component.empty())) { // Paper - Adventure // Leaf - Configurable connection message - join message
+-            joinMessage = io.papermc.paper.adventure.PaperAdventure.asVanilla(jm); // Paper - Adventure
++            final Component joinMessage = io.papermc.paper.adventure.PaperAdventure.asVanilla(jm); // Paper - Adventure
+             this.server.getPlayerList().broadcastSystemMessage(joinMessage, false); // Paper - Adventure
+         }
+         // CraftBukkit end
+@@ -443,12 +479,20 @@ public abstract class PlayerList {
+     }
+ 
+     public Optional<CompoundTag> loadPlayerData(final NameAndId nameAndId) {
++        return this.playerIo.load(this.playerDataName(nameAndId));
++    }
++
++    public java.util.concurrent.CompletableFuture<Optional<CompoundTag>> loadPlayerDataAsync(final NameAndId nameAndId) {
++        return this.playerIo.loadAsync(this.playerDataName(nameAndId));
++    }
++
++    private NameAndId playerDataName(final NameAndId nameAndId) {
+         UUID lastSingleplayerOwnerUUID = this.server.getWorldData().getSinglePlayerUUID();
+         if (this.server.isSingleplayerOwner(nameAndId) && lastSingleplayerOwnerUUID != null) {
+             LOGGER.debug("loading single player");
+-            return this.playerIo.load(new NameAndId(lastSingleplayerOwnerUUID, "<singleplayer owner>"));
++            return new NameAndId(lastSingleplayerOwnerUUID, "<singleplayer owner>");
+         } else {
+-            return this.playerIo.load(nameAndId);
++            return nameAndId;
+         }
+     }
+ 
+@@ -803,7 +847,19 @@ public abstract class PlayerList {
+         this.sendPlayerPermissionLevel(player, permissions, recalculatePermissions); // Paper - avoid recalculating permissions if possible
+     }
+ 
++    private final java.util.ArrayDeque<net.minecraft.server.network.ServerConfigurationPacketListenerImpl> pendingFinalJoins = new java.util.ArrayDeque<>();
++
++    public void queueFinalJoin(final net.minecraft.server.network.ServerConfigurationPacketListenerImpl listener) {
++        this.pendingFinalJoins.addLast(listener);
++    }
++
+     public void tick() {
++        final int configuredLimit = org.dreeam.leaf.config.modules.async.AsyncPlayerDataSave.finalJoinsPerTick;
++        final int pending = this.pendingFinalJoins.size();
++        final int limit = configuredLimit > 0 ? Math.min(configuredLimit, pending) : pending;
++        for (int i = 0; i < limit; ++i) {
++            this.pendingFinalJoins.removeFirst().finishJoin();
++        }
+         // Gale start - Purpur - spread out sending all player info
+         ServerPlayer[] sendAllPlayerInfoBucket = this.sendAllPlayerInfoBuckets[this.sendAllPlayerInfoIn];
+ 
+@@ -1305,6 +1361,22 @@ public abstract class PlayerList {
+     }
+ 
+     // CraftBukkit start
++    public record PreparedJoinFiles(Path statsPath, @Nullable com.google.gson.JsonElement stats,
++                                    Path advancementsPath, @Nullable com.google.gson.JsonElement advancements) {}
++
++    public java.util.concurrent.CompletableFuture<PreparedJoinFiles> prepareJoinFiles(final UUID uuid) {
++        final Path stats = this.server.getWorldPath(LevelResource.PLAYER_STATS_DIR).resolve(uuid + ".json");
++        final Path advancements = this.server.getWorldPath(LevelResource.PLAYER_ADVANCEMENTS_DIR).resolve(uuid + ".json");
++        return java.util.concurrent.CompletableFuture.supplyAsync(
++            () -> new PreparedJoinFiles(stats, ServerStatsCounter.readJoinFile(stats), advancements, PlayerAdvancements.readJoinFile(advancements)),
++            net.minecraft.util.Util.ioPool()
++        );
++    }
++
++    public PlayerAdvancements createPreparedAdvancements(final ServerPlayer player, final PreparedJoinFiles files) {
++        return new PlayerAdvancements(this.server.getFixerUpper(), this, this.server.getAdvancements(), files.advancementsPath(), player, files.advancements());
++    }
++
+     public ServerStatsCounter getPlayerStats(final ServerPlayer player) {
+         GameProfile gameProfile = player.getGameProfile();
+         ServerStatsCounter playerStatsCounter = player.getStats();
+diff --git a/net/minecraft/stats/ServerStatsCounter.java b/net/minecraft/stats/ServerStatsCounter.java
+index 84a3d9c0073eb389fcb74cffa3c55c9cf79d2fd8..44def93ce9557ac09eabef4d0aec2bfaa57cdb53 100644
+--- a/net/minecraft/stats/ServerStatsCounter.java
++++ b/net/minecraft/stats/ServerStatsCounter.java
+@@ -36,6 +36,7 @@ import net.minecraft.util.StrictJsonParser;
+ import net.minecraft.util.Util;
+ import net.minecraft.util.datafix.DataFixTypes;
+ import net.minecraft.world.entity.player.Player;
++import org.jspecify.annotations.Nullable;
+ import org.slf4j.Logger;
+ 
+ public class ServerStatsCounter extends StatsCounter {
+@@ -64,13 +65,14 @@ public class ServerStatsCounter extends StatsCounter {
+     }
+ 
+     public ServerStatsCounter(final MinecraftServer server, final Path file) {
++        this(server, file, readJoinFile(file));
++    }
++
++    public ServerStatsCounter(final MinecraftServer server, final Path file, final @Nullable JsonElement prepared) {
+         this.file = file;
+-        if (Files.isRegularFile(file)) {
+-            try (Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+-                JsonElement element = StrictJsonParser.parse(reader);
+-                this.parse(server.getFixerUpper(), element);
+-            } catch (IOException e) {
+-                LOGGER.error("Couldn't read statistics file {}", file, e);
++        if (prepared != null) {
++            try {
++                this.parse(server.getFixerUpper(), prepared);
+             } catch (JsonParseException e) {
+                 LOGGER.error("Couldn't parse statistics file {}", file, e);
+             }
+@@ -88,6 +90,19 @@ public class ServerStatsCounter extends StatsCounter {
+         // Paper end - Moved after stat fetching for player state file
+     }
+ 
++    public static @Nullable JsonElement readJoinFile(final Path file) {
++        if (Files.isRegularFile(file)) {
++            try (Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
++                return StrictJsonParser.parse(reader);
++            } catch (IOException e) {
++                LOGGER.error("Couldn't read statistics file {}", file, e);
++            } catch (JsonParseException e) {
++                LOGGER.error("Couldn't parse statistics file {}", file, e);
++            }
++        }
++        return null;
++    }
++
+     public void save() {
+         if (org.spigotmc.SpigotConfig.disableStatSaving) return; // Spigot
+         try {
+diff --git a/net/minecraft/world/level/storage/PlayerDataStorage.java b/net/minecraft/world/level/storage/PlayerDataStorage.java
+index f7707222a555a061b3195820bb7e150f806d045e..9129560e06873ed43cde3dbadbb0449ffab7bfae 100644
+--- a/net/minecraft/world/level/storage/PlayerDataStorage.java
++++ b/net/minecraft/world/level/storage/PlayerDataStorage.java
+@@ -165,6 +165,12 @@ public class PlayerDataStorage {
+         return this.load0(nameAndId);
+     }
+ 
++    public java.util.concurrent.CompletableFuture<Optional<CompoundTag>> loadAsync(final NameAndId nameAndId) {
++        final var pending = this.prefetched.remove(nameAndId);
++        return pending != null ? pending
++            : java.util.concurrent.CompletableFuture.supplyAsync(() -> this.load0(nameAndId), Util.ioPool());
++    }
++
+     // ExoLeaf start - async player data prefetch
+     private final java.util.concurrent.ConcurrentHashMap<NameAndId, java.util.concurrent.CompletableFuture<Optional<CompoundTag>>> prefetched = new java.util.concurrent.ConcurrentHashMap<>();
+ 

@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 1VicTim1 <184650295+1VicTim1@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:49:15 +0000
+Subject: [PATCH] ExoLeaf: add experimental async player join options
+
+
+diff --git a/src/main/java/io/papermc/paper/connection/HorriblePlayerLoginEventHack.java b/src/main/java/io/papermc/paper/connection/HorriblePlayerLoginEventHack.java
+index e1215b7403fb90a51b810036ccc38faaa81d29b1..65abecc15d045d893881cb73f71d9db9bc8e9a91 100644
+--- a/src/main/java/io/papermc/paper/connection/HorriblePlayerLoginEventHack.java
++++ b/src/main/java/io/papermc/paper/connection/HorriblePlayerLoginEventHack.java
+@@ -80,7 +80,7 @@ public class HorriblePlayerLoginEventHack {
+         if (connection.savedPlayerForLegacyEvents != null) {
+             player = connection.savedPlayerForLegacyEvents;
+         } else {
+-            ServerPlayer serverPlayer = new ServerPlayer(server, server.overworld(), profile, ClientInformation.createDefault());
++            ServerPlayer serverPlayer = new ServerPlayer(server, server.overworld(), profile, ClientInformation.createDefault(), connection.preparedLegacyJoinFiles);
+             connection.savedPlayerForLegacyEvents = serverPlayer;
+             player = serverPlayer;
+         }
+diff --git a/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java b/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java
+index 877a03efd60d6d63c36497af3a3d7ed951309108..46fea68f2799e4f8761af7ab167d441a7668640a 100644
+--- a/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java
++++ b/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java
+@@ -68,7 +68,12 @@ class PaperEventManager {
+                 String msg = "Could not pass event " + event.getEventName() + " to " + registration.getPlugin().getPluginMeta().getDisplayName();
+                 this.server.getLogger().log(Level.SEVERE, msg, ex);
+                 if (!(event instanceof ServerExceptionEvent)) { // We don't want to cause an endless event loop
+-                    this.callEvent(new ServerExceptionEvent(new ServerEventException(msg, ex, registration.getPlugin(), registration.getListener(), event)));
++                    final ServerExceptionEvent failure = new ServerExceptionEvent(new ServerEventException(msg, ex, registration.getPlugin(), registration.getListener(), event));
++                    if (event.isAsynchronous() && event instanceof org.bukkit.event.player.PlayerJoinEvent) {
++                        ((org.bukkit.craftbukkit.CraftServer) this.server).getServer().scheduleOnMain(() -> this.callEvent(failure));
++                    } else {
++                        this.callEvent(failure);
++                    }
+                 }
+             }
+         }
