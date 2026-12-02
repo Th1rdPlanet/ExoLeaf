@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 1VicTim1 <184650295+1VicTim1@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:12:43 +0000
+Subject: [PATCH] ExoLeaf: reduce allocations in movement and short-circuit mob
+ caps
+
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index a3709a2d7e6ec78ed032166b06c266091de8390e..342b3f843808d97ea217090cc959574f42f81b0e 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -2075,7 +2075,8 @@ public abstract class Entity
+                 } else {
+                     VoxelShape intersectShape = state.getEntityInsideCollisionShape(level, blockIntersection, Entity.this);
+                     boolean insideBlock = intersectShape == Shapes.block()
+-                        || Entity.this.collidedWithShapeMovingFrom(from, to, intersectShape.move(new Vec3(blockIntersection))); // Leaf - optimize collidedAlongVector
++                        || (intersectShape != Shapes.empty()
++                            && Entity.this.collidedWithShapeMovingFrom(from, to, intersectShape.move(blockIntersection))); // ExoLeaf - skip empty shapes and translate directly by block position
+                     final FluidState fluidState = state.getFluidState();
+                     boolean insideFluid = !fluidState.isEmpty() && Entity.this.collidedWithFluid(fluidState, blockIntersection, from, to);
+                     if ((insideBlock || insideFluid) && visitedBlocks.add(blockIntersection.asLong())) {
+diff --git a/net/minecraft/world/entity/EntityFluidInteraction.java b/net/minecraft/world/entity/EntityFluidInteraction.java
+index 87efdfcebb3a622d92e809d894a14ba0c037b29d..ada9580dc690f579592724547ba2489aec07f78d 100644
+--- a/net/minecraft/world/entity/EntityFluidInteraction.java
++++ b/net/minecraft/world/entity/EntityFluidInteraction.java
+@@ -204,28 +204,44 @@ public class EntityFluidInteraction {
+ 
+     public static class CurrentAccumulator { // Leaf - Replace entity tracker by fluid map - private -> public
+         private double height;
+-        private Vec3 accumulatedCurrent = Vec3.ZERO;
++        // ExoLeaf start - accumulate currents without creating a vector for each block
++        private double currentX;
++        private double currentY;
++        private double currentZ;
++        // ExoLeaf end - accumulate currents without creating a vector for each block
+         private int currentCount;
+ 
+         public void reset() {
+             this.height = 0.0;
+-            this.accumulatedCurrent = Vec3.ZERO;
++            this.currentX = 0.0; // ExoLeaf - accumulate currents without per-block vectors
++            this.currentY = 0.0;
++            this.currentZ = 0.0;
+             this.currentCount = 0;
+         }
+ 
+         public void accumulate(final Vec3 flow) {
+-            this.accumulatedCurrent = this.accumulatedCurrent.add(flow);
++            this.currentX += flow.x; // ExoLeaf - accumulate currents without per-block vectors
++            this.currentY += flow.y;
++            this.currentZ += flow.z;
+             this.currentCount++;
+         }
+ 
+         public void applyTo(final Entity entity, final double scale) {
+-            if (this.currentCount != 0 && !(this.accumulatedCurrent.lengthSqr() < 1.0E-5F)) {
++            // ExoLeaf start - create a vector only for the resulting impulse
++            if (this.currentCount == 0) {
++                return;
++            }
++            double lengthSquared = this.currentX * this.currentX + this.currentY * this.currentY + this.currentZ * this.currentZ;
++            if (!(lengthSquared < 1.0E-5F)) {
+                 Vec3 impulse;
+                 if (!(entity instanceof Player)) {
+-                    impulse = this.accumulatedCurrent.normalize();
++                    double length = Math.sqrt(lengthSquared);
++                    impulse = new Vec3(this.currentX / length, this.currentY / length, this.currentZ / length);
+                 } else {
+-                    impulse = this.accumulatedCurrent.scale(1.0 / this.currentCount);
++                    double inverseCount = 1.0 / this.currentCount;
++                    impulse = new Vec3(this.currentX * inverseCount, this.currentY * inverseCount, this.currentZ * inverseCount);
+                 }
++                // ExoLeaf end - create a vector only for the resulting impulse
+ 
+                 Vec3 oldMovement = entity.getDeltaMovement();
+                 impulse = impulse.scale(scale);
+diff --git a/net/minecraft/world/level/BlockGetter.java b/net/minecraft/world/level/BlockGetter.java
+index 4fb03447398608d48618a1b52e1ad1800c51029e..8a61b317c29e7498c557579ae44274fe31e693b1 100644
+--- a/net/minecraft/world/level/BlockGetter.java
++++ b/net/minecraft/world/level/BlockGetter.java
+@@ -19,6 +19,7 @@ import net.minecraft.world.phys.AABB;
+ import net.minecraft.world.phys.BlockHitResult;
+ import net.minecraft.world.phys.Vec3;
+ import net.minecraft.world.phys.shapes.VoxelShape;
++import org.dreeam.leaf.util.list.SimpleBlockPosIterator;
+ import org.jspecify.annotations.Nullable;
+ 
+ public interface BlockGetter extends LevelHeightAccessor {
+@@ -209,8 +210,8 @@ public interface BlockGetter extends LevelHeightAccessor {
+     static boolean forEachBlockIntersectedBetween(final Vec3 from, final Vec3 to, final AABB aabbAtTarget, final BlockGetter.BlockStepVisitor visitor) {
+         Vec3 travel = to.subtract(from);
+         if (travel.lengthSqr() < Mth.square(1.0E-5F)) {
+-            for (BlockPos blockPos : org.dreeam.leaf.util.list.SimpleBlockPosIterator.iterable(aabbAtTarget)) {
+-                if (!visitor.visit(blockPos, 0)) {
++            for (var positions = new SimpleBlockPosIterator(aabbAtTarget); positions.hasNext();) { // ExoLeaf - use the block iterator directly
++                if (!visitor.visit(positions.next(), 0)) {
+                     return false;
+                 }
+             }
+@@ -230,7 +231,8 @@ public interface BlockGetter extends LevelHeightAccessor {
+             // Leaf end - Sakura - optimise check inside blocks
+             LongSet visitedBlocks = new LongOpenHashSet();
+ 
+-            for (BlockPos blockPos : org.dreeam.leaf.util.list.SimpleBlockPosIterator.iterable(aabbAtTarget.move(travel.scale(-1.0)))) { // Leaf - Sakura - optimise check inside blocks
++            for (var positions = new SimpleBlockPosIterator(aabbAtTarget.move(travel.scale(-1.0))); positions.hasNext();) { // Leaf - Sakura - optimise check inside blocks // ExoLeaf - use the block iterator directly
++                BlockPos blockPos = positions.next();
+                 if (!visitor.visit(blockPos, 0)) {
+                     return false;
+                 }
+@@ -243,7 +245,8 @@ public interface BlockGetter extends LevelHeightAccessor {
+                 return false;
+             }
+ 
+-            for (BlockPos blockPos : org.dreeam.leaf.util.list.SimpleBlockPosIterator.iterable(aabbAtTarget)) { // Leaf - Sakura - optimise check inside blocks
++            for (var positions = new SimpleBlockPosIterator(aabbAtTarget); positions.hasNext();) { // Leaf - Sakura - optimise check inside blocks // ExoLeaf - use the block iterator directly
++                BlockPos blockPos = positions.next();
+                 if (visitedBlocks.add(blockPos.asLong()) && !visitor.visit(blockPos, iterations + 1)) {
+                     return false;
+                 }
+@@ -272,8 +275,8 @@ public interface BlockGetter extends LevelHeightAccessor {
+         int sweepMaxY = 0;
+         int sweepMaxZ = 0;
+ 
+-        for (BlockPos blockPos : org.dreeam.leaf.util.list.SimpleBlockPosIterator.iterable(aabbAtStart)) {
+-            if (!visitor.visit(blockPos, 0)) {
++        for (var positions = new SimpleBlockPosIterator(aabbAtStart); positions.hasNext();) { // ExoLeaf - use the block iterator directly
++            if (!visitor.visit(positions.next(), 0)) {
+                 return false;
+             }
+         }
+@@ -388,7 +391,8 @@ public interface BlockGetter extends LevelHeightAccessor {
+         }
+ 
+         final int finalIteration = iterations + 1;
+-        for (BlockPos blockPos : org.dreeam.leaf.util.list.SimpleBlockPosIterator.iterable(aabbAtTarget)) {
++        for (var positions = new SimpleBlockPosIterator(aabbAtTarget); positions.hasNext();) { // ExoLeaf - use the block iterator directly
++            BlockPos blockPos = positions.next();
+             final boolean inStartBounds = blockPos.getX() >= startMinX
+                 && blockPos.getX() <= startMaxX
+                 && blockPos.getY() >= startMinY
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 8fa783c45d8e3c37d9d301cc1d89c0d15090c853..705f0bab4f2f2363b7197b2be4d09a85d71d1ddb 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -256,6 +256,9 @@ public final class NaturalSpawner {
+                     final net.minecraft.server.level.ServerPlayer[] backingSet = inRange.getRawDataUnchecked();
+                     for (int k = 0, len = inRange.size(); k < len; k++) {
+                         minDiff = Math.min(limit - level.getChunkSource().chunkMap.getMobCountNear(backingSet[k], mobCategory), minDiff);
++                        if (minDiff <= 0) { // ExoLeaf - one player at the cap is enough to reject this category
++                            break;
++                        }
+                     }
+                 }
+ 
