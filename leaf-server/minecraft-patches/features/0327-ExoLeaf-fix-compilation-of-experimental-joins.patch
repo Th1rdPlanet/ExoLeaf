@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 1VicTim1 <184650295+1VicTim1@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:38:02 +0000
+Subject: [PATCH] ExoLeaf: fix compilation of experimental joins
+
+
+diff --git a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
+index 735e49e84d8c2d4dbd782b63f1ff9cd1d068dee0..c8d59f2bdb6de2eb6cd08905e87a4e3d74d04fa2 100644
+--- a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
+@@ -10,6 +10,7 @@ import java.net.InetAddress;
+ import java.net.InetSocketAddress;
+ import java.security.PrivateKey;
+ import java.util.Objects;
++import java.util.concurrent.CompletableFuture;
+ import java.util.concurrent.atomic.AtomicInteger;
+ import javax.crypto.Cipher;
+ import javax.crypto.SecretKey;
+@@ -304,7 +305,7 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+         }
+     }
+ 
+-    private @Nullable java.util.concurrent.CompletableFuture<PlayerList.PreparedJoinFiles> legacyJoinFiles;
++    private @Nullable CompletableFuture<PlayerList.PreparedJoinFiles> legacyJoinFiles;
+ 
+     private void finishLoginAndWaitForClient(final GameProfile gameProfile) {
+         this.state = ServerLoginPacketListenerImpl.State.PROTOCOL_SWITCHING;
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index f363e81787de0479a95a38167f1181fc2272e084..aff24ba8ac4d4b7f6ddf8a9eadea62c2c025138b 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -3,6 +3,7 @@ package net.minecraft.server.players;
+ import com.google.common.collect.Lists;
+ import com.google.common.collect.Maps;
+ import com.google.common.collect.Sets;
++import com.google.gson.JsonElement;
+ import com.mojang.authlib.GameProfile;
+ import com.mojang.logging.LogUtils;
+ import java.io.File;
+@@ -1361,8 +1362,8 @@ public abstract class PlayerList {
+     }
+ 
+     // CraftBukkit start
+-    public record PreparedJoinFiles(Path statsPath, @Nullable com.google.gson.JsonElement stats,
+-                                    Path advancementsPath, @Nullable com.google.gson.JsonElement advancements) {}
++    public record PreparedJoinFiles(Path statsPath, @Nullable JsonElement stats,
++                                    Path advancementsPath, @Nullable JsonElement advancements) {}
+ 
+     public java.util.concurrent.CompletableFuture<PreparedJoinFiles> prepareJoinFiles(final UUID uuid) {
+         final Path stats = this.server.getWorldPath(LevelResource.PLAYER_STATS_DIR).resolve(uuid + ".json");
