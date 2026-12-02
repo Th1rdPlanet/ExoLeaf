@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 1VicTim1 <184650295+1VicTim1@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:09:49 +0000
+Subject: [PATCH] ExoLeaf: prototype asynchronous mob collision candidate
+ search
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+index fc55f9ad34fab700eede3fc48f1cb4ffe147517a..c69c2ab88a049d5321d3a91d35f3266e3661dfd9 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+@@ -6,6 +6,7 @@ import ca.spottedleaf.moonrise.patches.chunk_system.level.chunk.ChunkData;
+ import ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity;
+ import com.google.common.collect.ImmutableList;
+ import com.mojang.logging.LogUtils;
++import it.unimi.dsi.fastutil.ints.IntArrayList;
+ import it.unimi.dsi.fastutil.objects.Reference2ObjectMap;
+ import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
+ import net.minecraft.nbt.CompoundTag;
+@@ -16,6 +17,7 @@ import net.minecraft.server.level.FullChunkStatus;
+ import net.minecraft.server.level.ServerLevel;
+ import net.minecraft.util.Mth;
+ import net.minecraft.util.ProblemReporter;
++import net.minecraft.util.Util;
+ import net.minecraft.world.entity.Entity;
+ import net.minecraft.world.entity.EntitySpawnReason;
+ import net.minecraft.world.entity.EntityType;
+@@ -30,11 +32,14 @@ import net.minecraft.world.level.storage.TagValueInput;
+ import net.minecraft.world.level.storage.TagValueOutput;
+ import net.minecraft.world.level.storage.ValueInput;
+ import net.minecraft.world.phys.AABB;
++import org.jspecify.annotations.Nullable;
+ import org.slf4j.Logger;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.Iterator;
+ import java.util.List;
++import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.Semaphore;
+ import java.util.function.Predicate;
+ 
+ public final class ChunkEntitySlices {
+@@ -416,12 +421,141 @@ public final class ChunkEntitySlices {
+         }
+     }
+ 
++    // ExoLeaf experiment: index candidate positions without reading live entities on a worker.
++    public static final class PushCandidateSnapshot {
++        private static final int GRID_SIZE = 12;
++        private static final double CELL_WIDTH = 2.0;
++        private static final double MARGIN = 0.5;
++        private static final Semaphore BUILD_SLOTS = new Semaphore(2);
++        private static final int[] EMPTY = new int[0];
++
++        private final double originX;
++        private final double originZ;
++        private boolean valid = true; // Accessed only from the owning tick thread.
++        private volatile int[][] cells;
++
++        private PushCandidateSnapshot(final int chunkX, final int chunkZ) {
++            this.originX = (chunkX << 4) - 4.0;
++            this.originZ = (chunkZ << 4) - 4.0;
++        }
++
++        public boolean checkBounds(final AABB sampled, final AABB current) {
++            this.valid &= current.minX >= sampled.minX - MARGIN && current.maxX <= sampled.maxX + MARGIN
++                && current.minZ >= sampled.minZ - MARGIN && current.maxZ <= sampled.maxZ + MARGIN;
++            return this.valid;
++        }
++
++        private int @Nullable [] candidates(final AABB box) {
++            final int[][] grid = this.cells;
++            if (grid == null || !this.valid || !(box.maxX <= box.minX + CELL_WIDTH && box.maxZ <= box.minZ + CELL_WIDTH)) {
++                return null;
++            }
++            final double x = (box.minX - this.originX) / CELL_WIDTH;
++            final double z = (box.minZ - this.originZ) / CELL_WIDTH;
++            if (!(x >= 0.0 && x < GRID_SIZE && z >= 0.0 && z < GRID_SIZE)) {
++                return null;
++            }
++            return grid[(int) z * GRID_SIZE + (int) x];
++        }
++
++        private void build(final AABB[] boxes) {
++            final IntArrayList[] lists = new IntArrayList[GRID_SIZE * GRID_SIZE];
++            for (int i = 0; i < boxes.length; ++i) {
++                final AABB box = boxes[i];
++                // A query starts in a cell and can extend at most one cell beyond it.
++                final int minX = Math.max(0, Mth.floor((box.minX - MARGIN - this.originX) / CELL_WIDTH) - 2);
++                final int maxX = Math.min(GRID_SIZE - 1, Mth.floor((box.maxX + MARGIN - this.originX) / CELL_WIDTH));
++                final int minZ = Math.max(0, Mth.floor((box.minZ - MARGIN - this.originZ) / CELL_WIDTH) - 2);
++                final int maxZ = Math.min(GRID_SIZE - 1, Mth.floor((box.maxZ + MARGIN - this.originZ) / CELL_WIDTH));
++                for (int z = minZ; z <= maxZ; ++z) {
++                    for (int x = minX; x <= maxX; ++x) {
++                        final int cell = z * GRID_SIZE + x;
++                        IntArrayList list = lists[cell];
++                        if (list == null) {
++                            lists[cell] = list = new IntArrayList();
++                        }
++                        list.add(i);
++                    }
++                }
++            }
++            final int[][] grid = new int[lists.length][];
++            for (int i = 0; i < grid.length; ++i) {
++                final IntArrayList list = lists[i];
++                if (list == null) {
++                    grid[i] = EMPTY;
++                } else if (list.size() <= boxes.length / 2) {
++                    grid[i] = list.toIntArray();
++                }
++            }
++            this.cells = grid;
++        }
++    }
++
+     private static final class BasicEntityList<E extends Entity> {
+ 
+         private static final int DEFAULT_CAPACITY = 4;
+ 
+         private E[] storage;
+         private int size;
++        private @Nullable PushCandidateSnapshot pushCandidates;
++        private long nextPushSnapshotTick = Long.MIN_VALUE;
++
++        private int @Nullable [] pushCandidates(final AABB query, final ServerLevel level, final int chunkX, final int chunkZ) {
++            final PushCandidateSnapshot snapshot = this.pushCandidates;
++            if (snapshot != null && snapshot.valid) {
++                return snapshot.candidates(query);
++            }
++            final long tick = level.getGameTime();
++            if (tick >= this.nextPushSnapshotTick) {
++                this.nextPushSnapshotTick = tick + 20L;
++                this.preparePushCandidates(chunkX, chunkZ);
++            }
++            return null;
++        }
++
++        private void preparePushCandidates(final int chunkX, final int chunkZ) {
++            final int count = this.size;
++            if (count < 64 || count > 512 || !PushCandidateSnapshot.BUILD_SLOTS.tryAcquire()) {
++                return;
++            }
++            boolean submitted = false;
++            try {
++                final AABB[] boxes = new AABB[count];
++                for (int i = 0; i < count; ++i) {
++                    final AABB box = this.storage[i].getBoundingBox();
++                    if (!(Double.isFinite(box.minX) && Double.isFinite(box.maxX) && Double.isFinite(box.minZ) && Double.isFinite(box.maxZ))) {
++                        return;
++                    }
++                    boxes[i] = box;
++                }
++                final PushCandidateSnapshot snapshot = new PushCandidateSnapshot(chunkX, chunkZ);
++                Util.backgroundExecutor().execute(() -> {
++                    try {
++                        snapshot.build(boxes);
++                    } finally {
++                        PushCandidateSnapshot.BUILD_SLOTS.release();
++                    }
++                });
++                submitted = true;
++                this.pushCandidates = snapshot;
++                for (int i = 0; i < count; ++i) {
++                    this.storage[i].leaf$watchPushCandidateBounds(snapshot, boxes[i]);
++                }
++            } catch (final RejectedExecutionException ignored) {
++                // The normal query still works during executor shutdown.
++            } finally {
++                if (!submitted) {
++                    PushCandidateSnapshot.BUILD_SLOTS.release();
++                }
++            }
++        }
++
++        private void invalidatePushCandidates() {
++            if (this.pushCandidates != null) {
++                this.pushCandidates.valid = false;
++                this.pushCandidates = null;
++            }
++        }
+         // Sakura start - use methods from EntityList
+         private it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap entityToIndex = null;
+         private void setupIndexMap() {
+@@ -456,6 +590,7 @@ public final class ChunkEntitySlices {
+         }
+ 
+         public void add(final E entity) {
++            this.invalidatePushCandidates();
+             final int idx = this.size++;
+             if (idx >= this.storage.length) {
+                 this.resize();
+@@ -489,6 +624,7 @@ public final class ChunkEntitySlices {
+                 return false;
+             }
+ 
++            this.invalidatePushCandidates();
+             // move the entity at the end to this index
+             final int endIndex = --this.size;
+             final E end = this.storage[endIndex];
+@@ -696,9 +832,13 @@ public final class ChunkEntitySlices {
+                 }
+ 
+                 final Entity[] storage = list.storage;
++                final int[] candidates = consumer instanceof org.dreeam.leaf.world.EntityPushState
++                    && except instanceof net.minecraft.world.entity.Mob && this.slices.world instanceof ServerLevel level
++                    ? list.pushCandidates(box, level, this.slices.chunkX, this.slices.chunkZ) : null;
++                final int length = candidates == null ? Math.min(storage.length, list.size()) : candidates.length;
+ 
+-                for (int i = 0, len = Math.min(storage.length, list.size()); i < len; ++i) {
+-                    final Entity entity = storage[i];
++                for (int i = 0; i < length; ++i) {
++                    final Entity entity = storage[candidates == null ? i : candidates[i]];
+                     if (entity == null || entity == except) {
+                         continue;
+                     }
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 342b3f843808d97ea217090cc959574f42f81b0e..d6a209dbb9667236dc3330b0523fd30e029f2d97 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -4979,6 +4979,16 @@ public abstract class Entity
+                 );
+     }
+ 
++    private ca.spottedleaf.moonrise.patches.chunk_system.level.entity.ChunkEntitySlices.@Nullable PushCandidateSnapshot leaf$pushCandidateSnapshot;
++    private @Nullable AABB leaf$sampledPushBounds;
++
++    public final void leaf$watchPushCandidateBounds(
++        final ca.spottedleaf.moonrise.patches.chunk_system.level.entity.ChunkEntitySlices.PushCandidateSnapshot snapshot, final AABB bounds
++    ) {
++        this.leaf$pushCandidateSnapshot = snapshot;
++        this.leaf$sampledPushBounds = bounds;
++    }
++
+     public final void setBoundingBox(final AABB bb) {
+         // Gale start - VMP - skip entity move if movement is zero
+         if (!this.boundingBoxChanged) {
+@@ -5014,6 +5024,11 @@ public abstract class Entity
+         if (len > 64) maxZ = minZ + 64.0;
+         this.bb = new AABB(minX, minY, minZ, maxX, maxY, maxZ);
+         // CraftBukkit end
++        final var snapshot = this.leaf$pushCandidateSnapshot;
++        if (snapshot != null && !snapshot.checkBounds(this.leaf$sampledPushBounds, this.bb)) {
++            this.leaf$pushCandidateSnapshot = null;
++            this.leaf$sampledPushBounds = null;
++        }
+     }
+ 
+     public final float getEyeHeight(final Pose pose) {
